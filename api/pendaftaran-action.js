@@ -64,6 +64,11 @@ module.exports = async function handler(req, res) {
     // Counter ini dimulai dari 0, sehingga anggota pertama mendapat 001.
     const counterRef = db.collection('system_counters').doc('nomor_induk_anggota_reset_001');
     const anggotaRef = db.collection('anggota').doc();
+    const authUid = String(p.authUid || '').trim();
+    // Token KTA dibuat saat approval agar anggota langsung memiliki KTA digital.
+    // 24 random bytes menghasilkan token base64url yang kompatibel dengan /api/kta-public.
+    const ktaToken = authUid ? require('crypto').randomBytes(24).toString('base64url') : '';
+    const ktaRef = db.collection('kta').doc(anggotaRef.id);
     let nomorInduk = '';
 
     await db.runTransaction(async tx => {
@@ -97,6 +102,7 @@ module.exports = async function handler(req, res) {
     const anggotaData = {
       nama: p.nama || '', nomorInduk, kelas: p.kelas || '', jurusan: p.jurusan || '', divisi: p.divisi || 'Pertolongan Pertama',
       foto: p.fotoDrive || '', jabatan: 'Anggota', statusKeanggotaan: 'Aktif', statusAkun: 'active', sumberData: 'registration',
+      ...(authUid ? { authUid, ktaToken } : {}),
       bergabung: new Date().toISOString().slice(0, 10),
       createdAt: FieldValue.serverTimestamp(), updatedAt: FieldValue.serverTimestamp()
     };
@@ -119,9 +125,18 @@ module.exports = async function handler(req, res) {
       }
       tx.set(anggotaRef, anggotaData);
       tx.set(db.collection('anggota_private').doc(anggotaRef.id), anggotaPrivateData);
+      if (authUid) {
+        tx.set(ktaRef, {
+          anggotaId: anggotaRef.id,
+          authUid,
+          ktaToken,
+          createdAt: FieldValue.serverTimestamp(),
+          updatedAt: FieldValue.serverTimestamp()
+        });
+      }
       tx.update(ref, { status: 'approved', anggotaId: anggotaRef.id, nomorInduk, diprosesOleh: decoded.uid, diprosesPada: FieldValue.serverTimestamp(), updatedAt: FieldValue.serverTimestamp() });
-      if (p.authUid) {
-        tx.set(db.collection('users').doc(String(p.authUid)), {
+      if (authUid) {
+        tx.set(db.collection('users').doc(authUid), {
           username: String(p.username || '').trim().toLowerCase(),
           nama: String(p.nama || '').trim(),
           email: String(p.email || '').trim().toLowerCase(),
@@ -130,7 +145,7 @@ module.exports = async function handler(req, res) {
         }, { merge: true });
       }
     });
-    return json(res, 200, { ok: true, status: 'approved', anggotaId: anggotaRef.id, nomorInduk });
+    return json(res, 200, { ok: true, status: 'approved', anggotaId: anggotaRef.id, nomorInduk, ktaCreated: Boolean(authUid) });
   } catch (e) {
     console.error('[api/pendaftaran-action]', e);
     const known = {

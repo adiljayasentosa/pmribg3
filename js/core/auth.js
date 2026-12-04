@@ -143,6 +143,16 @@ function getCurrentUser() {
   } catch { return null; }
 }
 
+function _authWithTimeout(promise, ms, message) {
+  let timer;
+  return Promise.race([
+    promise,
+    new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error(message || "Permintaan autentikasi terlalu lama.")), ms);
+    })
+  ]).finally(() => clearTimeout(timer));
+}
+
 /* ────────────────────────────────────
    INIT AUTH — dipanggil di awal setiap halaman yang butuh login.
    onUser(user) dipanggil jika sesi valid.
@@ -172,19 +182,22 @@ function initAuth(onUser, onNoUser) {
        fallback ke cache sesi yang sudah ada. */
     let user = null;
     try {
-      const snap = await firebase.firestore()
-        .collection("users").doc(firebaseUser.uid).get();
+      const snap = await _authWithTimeout(
+        firebase.firestore().collection("users").doc(firebaseUser.uid).get(),
+        10000,
+        "Pengambilan profil Firestore terlalu lama."
+      );
       if (snap.exists) {
         user = { ...snap.data(), authUid: firebaseUser.uid };
         localStorage.setItem(SESSION_KEY, JSON.stringify(user));
         _currentUser = user;
       } else {
-        const idToken = await firebaseUser.getIdToken(true);
-        const response = await fetch("/api/auth", {
+        const idToken = await _authWithTimeout(firebaseUser.getIdToken(true), 8000, "Token login tidak merespons.");
+        const response = await _authWithTimeout(fetch("/api/auth", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ action:'profile', idToken })
-        });
+        }), 10000, "Server profil tidak merespons.");
         let data = {};
         try { data = await response.json(); } catch (_) {}
         if (response.ok && data.ok && data.profile) {
@@ -195,7 +208,25 @@ function initAuth(onUser, onNoUser) {
       }
     } catch(e) {
       console.error("[PMR] Gagal ambil profil terbaru:", e);
-      user = getCurrentUser();
+      // Jika Firestore client timeout/ditolak, coba jalur Admin SDK sebelum
+      // memakai cache lokal. Ini menjaga sesi valid tetap bisa bootstrap.
+      try {
+        const idToken = await _authWithTimeout(firebaseUser.getIdToken(true), 8000, "Token login tidak merespons.");
+        const response = await _authWithTimeout(fetch("/api/auth", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ action:'profile', idToken })
+        }), 10000, "Server profil tidak merespons.");
+        const data = await response.json().catch(() => ({}));
+        if (response.ok && data.ok && data.profile) {
+          user = { ...data.profile, authUid: firebaseUser.uid };
+          localStorage.setItem(SESSION_KEY, JSON.stringify(user));
+          _currentUser = user;
+        }
+      } catch (fallbackError) {
+        console.error("[PMR] Fallback profil server gagal:", fallbackError);
+      }
+      if (!user) user = getCurrentUser();
     }
 
     if (user && user.role === 'anggota' && (String(user.status || '').toLowerCase() === 'pending' || !user.anggotaId)) {

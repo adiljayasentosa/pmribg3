@@ -53,6 +53,16 @@ function _laporkanStatusCache(snap) {
  * nyata (role-check tidak sinkron dengan Rules) dan errornya
  * tetap dicetak jelas ke console — tidak didiamkan.
  */
+function _dbWithTimeout(promise, ms, label) {
+  let timer;
+  return Promise.race([
+    promise,
+    new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error(label || "Permintaan data terlalu lama.")), ms);
+    })
+  ]).finally(() => clearTimeout(timer));
+}
+
 async function _fetchAman(fetchFn, namaCollection) {
   try {
     const snap = await fetchFn();
@@ -206,31 +216,47 @@ const DB = {
     /* Portal anggota: fetch hanya data yang memang dibutuhkan.
        Data operasional yang sensitif dibatasi lagi oleh Firestore Rules. */
     if (role === 'anggota') {
-      const snapAnggota = await fdb.collection("anggota").orderBy("nama").get();
-      AppState.anggota = snapAnggota.docs.map(d => _normalisasiAnggota({id:d.id,...d.data()})).sort(compareAnggotaKelasNama);
-      const me = AppState.anggota.find(a =>
-        (getCurrentUser()?.anggotaId && String(a.id) === String(getCurrentUser().anggotaId)) ||
-        (firebase.auth().currentUser?.uid && String(a.authUid || '') === String(firebase.auth().currentUser.uid)) ||
-        (getCurrentUser()?.username && String(a.nomorInduk || '').toLowerCase() === String(getCurrentUser().username).toLowerCase())
-      );
+      // Ambil identitas anggota melalui endpoint server yang memverifikasi UID.
+      // Ini menghindari dashboard anggota bergantung pada query seluruh collection
+      // anggota, sekaligus memulihkan binding/KTA lama yang belum lengkap.
+      const currentUser = firebase.auth().currentUser;
+      if (!currentUser) throw new Error("Sesi Firebase anggota tidak ditemukan. Silakan login ulang.");
+      const idToken = await _dbWithTimeout(currentUser.getIdToken(), 10000, "Token login anggota tidak merespons.");
+      const response = await _dbWithTimeout(fetch("/api/kta-member-session", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ idToken })
+      }), 15000, "Server anggota tidak merespons. Periksa koneksi internet.");
+      const memberSession = await _dbWithTimeout(response.json().catch(() => ({})), 10000, "Data sesi anggota tidak lengkap.");
+      if (!response.ok || !memberSession.ok || !memberSession.member?.id) {
+        throw new Error(memberSession.error || "Data anggota belum dapat dimuat. Hubungi pengurus untuk sinkronisasi akun.");
+      }
+      const memberRecord = _normalisasiAnggota({
+        id: String(memberSession.member.id),
+        ...memberSession.member,
+        authUid: currentUser.uid,
+        ktaToken: memberSession.kta?.ktaToken || ""
+      });
+      AppState.anggota = [memberRecord];
+      const me = memberRecord;
+      AppState.memberKta = memberSession.kta || {};
       AppState.kegiatan = await _fetchAman(() => fdb.collection("kegiatan").orderBy("tanggal","desc").get(), "kegiatan");
-      AppState.piket = []; AppState.upacara = []; AppState.presensiHistory = []; AppState.iuran = []; AppState.memberKta = {};
+      AppState.piket = []; AppState.upacara = []; AppState.presensiHistory = []; AppState.iuran = [];
       const memberStatus = String(me?.statusKeanggotaan || me?.status || 'Aktif').toLowerCase();
       const isMemberActive = memberStatus === 'aktif';
       const isMemberAlumni = memberStatus === 'alumni';
       if (me && (isMemberActive || isMemberAlumni)) {
-        const ktaPromise = fdb.collection("kta").doc(String(me.id)).get().then(s => s.exists ? {id:s.id,...s.data()} : null).catch(e => { console.error("[PMR] Gagal memuat KTA anggota:", e); return null; });
-        const operational = isMemberActive ? Promise.all([
+        const [piket, upacara, presensi, iuran, nominal] = isMemberActive ? await Promise.all([
           _fetchAman(() => fdb.collection("piket").orderBy("tanggal","desc").get(), "piket"),
           _fetchAman(() => fdb.collection("upacara").orderBy("tanggal","desc").get(), "upacara"),
           _fetchAman(() => fdb.collection("presensi").where("anggotaId","==",String(me.id)).get(), "presensi"),
           _fetchAman(() => fdb.collection("iuran").where("anggotaId","==",String(me.id)).get(), "iuran"),
           fdb.collection("iuran").doc("_pengaturan").get().then(s => s.exists ? {id:s.id,...s.data()} : null).catch(e => { console.error("[PMR] Gagal memuat iuran/_pengaturan:", e); return null; })
-        ]) : Promise.resolve([[],[],[],[],null]);
-        const [[piket, upacara, presensi, iuran, nominal], kta] = await Promise.all([operational, ktaPromise]);
+        ]) : [[],[],[],[],null];
         AppState.piket = piket; AppState.upacara = upacara; AppState.presensiHistory = presensi; AppState.iuran = iuran;
         const setting = nominal; AppState.nominalIuranStandar = setting?.nominalStandar || 5000;
-        AppState.memberKta = kta || {};
+        // KTA sudah diverifikasi dan dimuat melalui endpoint server di atas.
+        AppState.memberKta = AppState.memberKta || {};
       }
       _hitungRingkasan();
       return;
@@ -279,16 +305,28 @@ const DB = {
         (getCurrentUser()?.username && String(a.nomorInduk || '').toLowerCase() === String(getCurrentUser().username).toLowerCase())
       );
       this._listeners.push(
-        fdb.collection("anggota").orderBy("nama").onSnapshot(snap=>{ _laporkanStatusCache(snap); AppState.anggota=snap.docs.map(d=>_normalisasiAnggota({id:d.id,...d.data()})).sort(compareAnggotaKelasNama); _reRenderPage(); }),
         fdb.collection("kegiatan").orderBy("tanggal","desc").onSnapshot(snap=>{ _laporkanStatusCache(snap); AppState.kegiatan=snap.docs.map(d=>({id:d.id,...d.data()})); _reRenderPage(); })
       );
+      if (me) {
+        // Pantau hanya dokumen anggota milik sesi ini, bukan seluruh collection.
+        this._listeners.push(
+          fdb.collection("anggota").doc(String(me.id)).onSnapshot(snap=>{
+            if (snap.exists) AppState.anggota=[_normalisasiAnggota({id:snap.id,...snap.data()})];
+            _reRenderPage();
+          })
+        );
+      }
       if (me && String(me.statusKeanggotaan || me.status || 'Aktif').toLowerCase() === 'aktif') {
         this._listeners.push(
           fdb.collection("presensi").where("anggotaId","==",String(me.id)).onSnapshot(snap=>{_laporkanStatusCache(snap);AppState.presensiHistory=snap.docs.map(d=>({id:d.id,...d.data()}));_reRenderPage();}),
           fdb.collection("iuran").where("anggotaId","==",String(me.id)).onSnapshot(snap=>{_laporkanStatusCache(snap);AppState.iuran=snap.docs.map(d=>({id:d.id,...d.data()}));_reRenderPage();}),
           fdb.collection("piket").orderBy("tanggal","desc").onSnapshot(snap=>{_laporkanStatusCache(snap);AppState.piket=snap.docs.map(d=>({id:d.id,...d.data()}));_reRenderPage();}),
-          fdb.collection("upacara").orderBy("tanggal","desc").onSnapshot(snap=>{_laporkanStatusCache(snap);AppState.upacara=snap.docs.map(d=>({id:d.id,...d.data()}));_reRenderPage();}),
-          fdb.collection("kta").doc(String(me.id)).onSnapshot(snap=>{AppState.memberKta=snap.exists?snap.data():{};_reRenderPage();})
+          fdb.collection("upacara").orderBy("tanggal","desc").onSnapshot(snap=>{_laporkanStatusCache(snap);AppState.upacara=snap.docs.map(d=>({id:d.id,...d.data()}));_reRenderPage();})
+        );
+      }
+      if (me && ['aktif','alumni'].includes(String(me.statusKeanggotaan || me.status || 'Aktif').toLowerCase())) {
+        this._listeners.push(
+          fdb.collection("kta").doc(String(me.id)).onSnapshot(snap=>{AppState.memberKta=snap.exists?snap.data():AppState.memberKta||{};_reRenderPage();})
         );
       }
       return;

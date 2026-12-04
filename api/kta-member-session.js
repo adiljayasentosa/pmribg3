@@ -17,6 +17,7 @@ module.exports = async function handler(req, res) {
     const { initializeApp, cert, getApps } = require('firebase-admin/app');
     const { getAuth } = require('firebase-admin/auth');
     const { getFirestore, FieldValue } = require('firebase-admin/firestore');
+    const { randomBytes } = require('crypto');
 
     if (!getApps().length) {
       const serviceAccount = getServiceAccount();
@@ -63,7 +64,14 @@ module.exports = async function handler(req, res) {
       return json(res, 403, { error: 'Akun berhasil login, tetapi hubungan akun dengan data anggota belum ditemukan. Hubungi pengurus untuk sinkronisasi akun KTA.' });
     }
 
-    const a = anggotaSnap.data() || {};
+    let a = anggotaSnap.data() || {};
+    // Profil users/{uid}.anggotaId adalah binding server-side yang tepercaya.
+    // Jika dokumen anggota lama belum memiliki authUid, pulihkan hanya ketika
+    // ID anggota pada profil cocok persis dan field authUid masih kosong.
+    if (!String(a.authUid || '') && String(user.anggotaId || '') === anggotaId) {
+      await db.collection('anggota').doc(anggotaId).set({ authUid: decoded.uid, statusAkun: 'active', updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+      a = { ...a, authUid: decoded.uid };
+    }
     if (String(a.authUid || '') !== decoded.uid) {
       return json(res, 403, { error: 'Akun belum terhubung ke data anggota yang valid. Hubungi pengurus.' });
     }
@@ -84,24 +92,41 @@ module.exports = async function handler(req, res) {
     let ktaSnap = await ktaRef.get();
     let kta = ktaSnap.exists ? (ktaSnap.data() || {}) : {};
 
-    // KTA documents created by the current account are safe to repair if missing.
-    // Never create/repair from a weak client-supplied member ID alone.
-    if (!ktaSnap.exists || String(kta.authUid || '') !== decoded.uid) {
-      if (String(kta.authUid || '') && String(kta.authUid) !== decoded.uid) {
-        return json(res, 403, { error: 'Data KTA terhubung ke akun lain. Hubungi pengurus.' });
-      }
-      const ktaToken = String(kta.ktaToken || a.ktaToken || '').trim();
-      if (!ktaToken) return json(res, 403, { error: 'KTA belum diaktifkan untuk akun ini. Hubungi pengurus.' });
-      await ktaRef.set({
-        anggotaId,
-        authUid: decoded.uid,
-        ktaToken,
-        updatedAt: FieldValue.serverTimestamp()
-      }, { merge: true });
+    // Akun anggota yang sudah terverifikasi boleh memulihkan KTA miliknya.
+    // Binding didasarkan pada users/{uid}.anggotaId + anggota.authUid, bukan
+    // pada ID anggota yang dikirim browser.
+    if (String(kta.authUid || '') && String(kta.authUid) !== decoded.uid) {
+      return json(res, 403, { error: 'Data KTA terhubung ke akun lain. Hubungi pengurus.' });
+    }
+    let ktaToken = String(kta.ktaToken || a.ktaToken || '').trim();
+    if (!ktaSnap.exists || String(kta.authUid || '') !== decoded.uid || !String(kta.ktaToken || '').trim() || !String(a.ktaToken || '').trim()) {
+      await db.runTransaction(async tx => {
+        const latestKtaSnap = await tx.get(ktaRef);
+        const latestKta = latestKtaSnap.exists ? (latestKtaSnap.data() || {}) : {};
+        if (String(latestKta.authUid || '') && String(latestKta.authUid) !== decoded.uid) {
+          throw Object.assign(new Error('Data KTA terhubung ke akun lain. Hubungi pengurus.'), { code: 'KTA_OWNED_BY_OTHER' });
+        }
+        ktaToken = String(latestKta.ktaToken || a.ktaToken || '').trim()
+          || randomBytes(24).toString('base64url');
+        tx.set(ktaRef, {
+          anggotaId,
+          authUid: decoded.uid,
+          ktaToken,
+          ...(!latestKtaSnap.exists ? { createdAt: FieldValue.serverTimestamp() } : {}),
+          updatedAt: FieldValue.serverTimestamp()
+        }, { merge: true });
+        tx.set(db.collection('anggota').doc(anggotaId), {
+          authUid: decoded.uid,
+          ktaToken,
+          statusAkun: 'active',
+          updatedAt: FieldValue.serverTimestamp()
+        }, { merge: true });
+      });
+      a = { ...a, authUid: decoded.uid, ktaToken };
       kta = { ...kta, anggotaId, authUid: decoded.uid, ktaToken };
     }
 
-    const ktaToken = String(kta.ktaToken || '').trim();
+    ktaToken = String(kta.ktaToken || '').trim();
     if (!ktaToken) return json(res, 403, { error: 'KTA belum memiliki token. Hubungi pengurus.' });
     if (targetToken && targetToken !== ktaToken) return json(res, 403, { error: 'QR KTA ini bukan milik akun yang sedang login.' });
 
@@ -114,6 +139,7 @@ module.exports = async function handler(req, res) {
         kelas: a.kelas || '',
         jabatan: a.jabatan || 'Anggota',
         divisi: a.divisi || '',
+        foto: a.foto || '',
         statusKeanggotaan: a.statusKeanggotaan || 'Aktif'
       },
       kta: { anggotaId, ktaToken }
@@ -125,7 +151,8 @@ module.exports = async function handler(req, res) {
       'auth/id-token-expired': 'Sesi login sudah kedaluwarsa. Silakan login lagi.',
       'auth/id-token-revoked': 'Sesi login sudah dicabut. Silakan login lagi.',
       'auth/invalid-id-token': 'Token login tidak valid. Silakan login lagi.',
-      'permission-denied': 'Backend tidak memiliki izin mengakses data KTA.'
+      'permission-denied': 'Backend tidak memiliki izin mengakses data KTA.',
+      'KTA_OWNED_BY_OTHER': 'Data KTA terhubung ke akun lain. Hubungi pengurus.'
     };
     return json(res, code === 'auth/id-token-expired' || code === 'auth/id-token-revoked' || code === 'auth/invalid-id-token' ? 401 : 500,
       { error: known[code] || e.message || 'Gagal memuat KTA anggota.' });

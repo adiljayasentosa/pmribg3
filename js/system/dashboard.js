@@ -26,26 +26,43 @@ document.addEventListener("DOMContentLoaded", () => {
 
   initAuth(
     async (user) => {
-      /* Muat data ke AppState */
-      await DB.init();
+      try {
+        /* Muat data ke AppState. Tangani kegagalan agar skeleton tidak
+           tertinggal selamanya jika bootstrap Firestore gagal. */
+        await _dbWithTimeout(DB.init(), 20000, "Pemuatan data dashboard terlalu lama. Periksa koneksi atau akses Firebase.");
 
-      /* Pasang handler re-render ke AppState listener */
-      setReRenderHandler(() => {
-        let halaman = location.hash.replace("#","") || (user.role === "pembina" ? "pembina" : "beranda");
-        if (user.role === "anggota" && halaman !== "anggota") halaman = "anggota";
-        
-        if (PAGES[halaman]) {
-          document.getElementById("content-area").innerHTML = "";
-          PAGES[halaman].render(document.getElementById("content-area"), user);
+        /* Pasang handler re-render ke AppState listener */
+        setReRenderHandler(() => {
+          let halaman = location.hash.replace("#","") || (user.role === "pembina" ? "pembina" : "beranda");
+          if (user.role === "anggota" && halaman !== "anggota") halaman = "anggota";
+
+          if (PAGES[halaman]) {
+            document.getElementById("content-area").innerHTML = "";
+            PAGES[halaman].render(document.getElementById("content-area"), user);
+          }
+        });
+
+        /* Aktifkan real-time listener (Firestore) */
+        await DB.initListeners();
+
+        /* Mulai dashboard */
+        _initDashboard(user);
+      } catch (e) {
+        console.error("[PMR] Dashboard gagal dimuat:", e);
+        try { DB.stopListeners(); } catch (_) {}
+        const area = document.getElementById("content-area");
+        if (area) {
+          area.innerHTML = `
+            <section class="card" style="max-width:640px;margin:32px auto;padding:24px">
+              <h2>Dashboard belum dapat dimuat</h2>
+              <p>Login berhasil, tetapi data dashboard gagal dimuat. Periksa koneksi dan akses Firestore, lalu coba lagi.</p>
+              <button class="btn btn-primary" id="btn-retry-dashboard" type="button">Coba lagi</button>
+            </section>`;
+          document.getElementById("btn-retry-dashboard")?.addEventListener("click", () => location.reload());
         }
-      });
-
-      /* Aktifkan real-time listener (Firestore) */
-      await DB.initListeners();
-
-      /* Mulai dashboard */
-      _initDashboard(user);
-      _setLoadingState(false);
+      } finally {
+        _setLoadingState(false);
+      }
     },
     () => { window.location.href = "login.html"; }
   );
