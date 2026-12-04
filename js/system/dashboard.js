@@ -26,10 +26,14 @@ document.addEventListener("DOMContentLoaded", () => {
 
   initAuth(
     async (user) => {
+      let bootstrapStage = "Persiapan dashboard";
       try {
         /* Muat data ke AppState. Tangani kegagalan agar skeleton tidak
            tertinggal selamanya jika bootstrap Firestore gagal. */
+        bootstrapStage = "DB.init() — memuat data awal";
+        console.info("[PMR][Dashboard] Mulai:", bootstrapStage);
         await _dbWithTimeout(DB.init(), 20000, "Pemuatan data dashboard terlalu lama. Periksa koneksi atau akses Firebase.");
+        console.info("[PMR][Dashboard] Selesai: DB.init()");
 
         /* Pasang handler re-render ke AppState listener */
         setReRenderHandler(() => {
@@ -43,21 +47,33 @@ document.addEventListener("DOMContentLoaded", () => {
         });
 
         /* Aktifkan real-time listener (Firestore) */
+        bootstrapStage = "DB.initListeners() — memasang listener Firestore";
+        console.info("[PMR][Dashboard] Mulai:", bootstrapStage);
         await DB.initListeners();
+        console.info("[PMR][Dashboard] Selesai: DB.initListeners()");
 
         /* Mulai dashboard */
+        bootstrapStage = "_initDashboard() — merender dashboard";
+        console.info("[PMR][Dashboard] Mulai:", bootstrapStage);
         _initDashboard(user);
+        console.info("[PMR][Dashboard] Selesai: _initDashboard()");
       } catch (e) {
-        console.error("[PMR] Dashboard gagal dimuat:", e);
+        console.error("[PMR] Dashboard gagal dimuat pada tahap:", bootstrapStage, e);
         try { DB.stopListeners(); } catch (_) {}
         const area = document.getElementById("content-area");
         if (area) {
           area.innerHTML = `
             <section class="card" style="max-width:640px;margin:32px auto;padding:24px">
               <h2>Dashboard belum dapat dimuat</h2>
-              <p>Login berhasil, tetapi data dashboard gagal dimuat. Periksa koneksi dan akses Firestore, lalu coba lagi.</p>
+              <p>Login berhasil, tetapi proses dashboard gagal pada salah satu tahap inisialisasi.</p>
+              <p style="margin:12px 0 4px"><strong>Tahap:</strong> <span id="dashboard-error-stage"></span></p>
+              <p style="margin:4px 0 16px"><strong>Pesan:</strong> <span id="dashboard-error-message"></span></p>
               <button class="btn btn-primary" id="btn-retry-dashboard" type="button">Coba lagi</button>
             </section>`;
+          const stageEl = document.getElementById("dashboard-error-stage");
+          const messageEl = document.getElementById("dashboard-error-message");
+          if (stageEl) stageEl.textContent = bootstrapStage;
+          if (messageEl) messageEl.textContent = e?.message || "Kesalahan tidak diketahui. Periksa console browser.";
           document.getElementById("btn-retry-dashboard")?.addEventListener("click", () => location.reload());
         }
       } finally {
