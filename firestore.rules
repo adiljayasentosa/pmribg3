@@ -368,9 +368,15 @@ match /piket/{jadwalId} {
     // ═══════════════════════════════════════════════════════════════
     match /iuran/{iuranId} {
 
-      // READ: Admin, ketua, wakil (pengawasan), bendahara —
-      // identik keuangan.
-      allow read: if isPengurus();
+      // READ: Pengurus dapat membaca seluruh data iuran.
+      // Anggota portal hanya boleh membaca record miliknya sendiri.
+      // Query client wajib membatasi dengan where("anggotaId", "==", anggotaId).
+      // Dokumen _pengaturan tidak memiliki anggotaId dan tetap tertutup bagi anggota.
+      allow read: if isPengurus() || (
+        isPortalMember() &&
+        resource.data.get('anggotaId', '') ==
+          get(/databases/$(database)/documents/users/$(request.auth.uid)).data.anggotaId
+      );
 
       // CREATE & UPDATE: Admin dan bendahara — identik keuangan.
       // Mencakup .set(...,{merge:true}) pada iuran/_pengaturan
