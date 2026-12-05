@@ -1,4 +1,4 @@
-/* PMR WIRA UNIT — UI Icon System v1.1.72
+/* PMR WIRA UNIT — UI Icon System v1.1.79
  * Mengganti emoji yang berfungsi sebagai ikon antarmuka dengan SVG outline.
  * Emoji di paragraf/konten editorial sengaja dipertahankan agar isi teks tidak berubah.
  */
@@ -52,6 +52,9 @@
     graduation: '<path d="m2 10 10-5 10 5-10 5-10-5Z"/><path d="M6 12v5c4 3 8 3 12 0v-5m4-2v6"/>',
     calendarCheck: '<rect x="3" y="5" width="18" height="16" rx="2"/><path d="M16 3v4M8 3v4M3 10h18m-13 5 2 2 4-4"/>'
   };
+  // Node teks hasil konversi tidak boleh diproses ulang oleh MutationObserver.
+  // Ini mencegah emoji yang tidak punya mapping memicu siklus mutasi tanpa akhir.
+  const processedTextNodes = new WeakSet();
   const MAP = {
     '✓':'check','✅':'check','✗':'x','✕':'x','🗑':'trash','📅':'calendar','🗓':'calendar','❤':'heart','❤️':'heart','✏':'edit','✎':'edit','⚠':'alert','📦':'package','🖨':'printer','👥':'users','👤':'user','🙋':'hand','💰':'wallet','💳':'money','📷':'camera','📸':'camera','🖼':'image','🏠':'home','🔄':'refresh','📋':'clipboard','📝':'edit','📢':'megaphone','🔔':'bell','☎':'phone','🔍':'search','⚙':'settings','🚩':'flag','💾':'save','💡':'lightbulb','🕐':'clock','🕓':'clock','🔒':'lock','📊':'chart','🌱':'leaf','✨':'sparkles','✚':'plus','⚡':'bolt','🔥':'flame','🔴':'alert','👁':'eye','📣':'megaphone','👋':'hand','ℹ':'info','ℹ️':'info','✉':'mail','✉️':'mail','🗺':'map','🗺️':'map','📚':'book','🔗':'link','☰':'menu','↪':'logout','↩':'logout','📈':'chart','🎯':'target','🎓':'graduation','🗓️':'calendar','🗓':'calendar','🩺':'heart','🩹':'heart','🧾':'file','📄':'file','📁':'file','🛡':'shield','🛡️':'shield','🪴':'leaf','⭐':'sparkles','🌟':'sparkles','❌':'x','❎':'x','➕':'plus','➖':'x','⏰':'clock','🕒':'clock','🕔':'clock','🧑':'user','👨‍👩‍👧':'users','🧍':'user','🧑‍🤝‍🧑':'users','📱':'phone','💬':'activity','💭':'activity','📌':'flag','📍':'map','🧹':'trash','🗂':'file','🗂️':'file','📑':'file','🔐':'lock','🔓':'lock','🔧':'settings','🛠':'settings','🛠️':'settings','🧭':'map','🚪':'logout','🎉':'sparkles','🥇':'target','🏆':'target','🩷':'heart','💖':'heart','💗':'heart','🤝':'users','🙏':'hand','🧑‍🏫':'graduation','🧑‍💻':'settings','🔎':'search','➤':'check','♟':'users','👨':'user','👩':'user','👧':'user','🏫':'graduation','💻':'settings'
   };
@@ -63,6 +66,7 @@
     node.classList.add('ui-icon-svg'); node.innerHTML = ICONS[name] || ICONS.sparkles; return node;
   }
   function convertTextNode(node) {
+    if (processedTextNodes.has(node)) return;
     if (!node.parentElement || node.parentElement.closest('script,style,textarea,input,code,pre,[data-keep-emoji]')) return;
     const parent = node.parentElement;
     const isUi = !!parent.closest('button,a,[role="button"],.icon,.stat-icon,.menu-icon,.nav-icon,.action-icon,.badge,.status-badge,.toast,.alert,.empty-state,.card-icon,.feature-icon,.btn,.tab,.sidebar-item,.nav-item,.card-title,.section-label,.page-title,.page-sub,.breadcrumb,.member-brand,.member-hero-copy,.member-settings-actions,.member-lock,.member-kta-red,.pembina-stat-card,.pembina-list-dot,.kta-verified,.footer,.site-footer,footer,[class*="icon"],[class*="title"]');
@@ -70,14 +74,27 @@
     const raw = node.nodeValue;
     const re = /(?:❤️|❤|🩷|💖|💗|✓|✅|❌|❎|✗|✕|✏|✎|⚠️|⚠|🗑️|🗑|📅|🗓️|🗓|📦|🖨️|🖨|👥|👤|🙋|👋|💰|💳|📷|📸|🖼️|🖼|🏠|🔄|📋|📝|📢|📣|🔔|☎|🔍|🔎|⚙️|⚙|🚩|💾|💡|🕐|🕓|🕒|🕔|⏰|🔒|🔐|🔓|📊|📈|🌱|🪴|✨|⭐|🌟|✚|➕|➖|⚡|🔥|🔴|👁|ℹ️|ℹ|✉️|✉|🗺️|🗺|📚|🔗|☰|↪|↩|🎯|🎓|🩺|🩹|🧾|📄|📁|🛡️|🛡|❌|➤|📱|💬|💭|📌|📍|🧹|🗂️|🗂|📑|🔧|🛠️|🛠|🧭|🚪|🎉|🥇|🏆|🤝|🙏|♟|👨|👩|👧|🏫|💻)/gu;
     if (!re.test(raw)) return; re.lastIndex = 0;
-    const frag = document.createDocumentFragment(); let last = 0, match;
+    processedTextNodes.add(node);
+    const frag = document.createDocumentFragment(); let last = 0, match, converted = false;
+    const appendText = text => {
+      if (!text) return;
+      const textNode = document.createTextNode(text);
+      // MutationObserver akan melihat node ini setelah frag dipasang.
+      processedTextNodes.add(textNode);
+      frag.append(textNode);
+    };
     while ((match = re.exec(raw))) {
-      if (match.index > last) frag.append(document.createTextNode(raw.slice(last, match.index)));
-      const name = MAP[match[0]];
-      if (name) frag.append(svg(name)); else frag.append(document.createTextNode(match[0]));
+      const name = MAP[match[0]] || MAP[match[0].replace(/\uFE0F/g, '')];
+      // Jika emoji tidak dikenal, biarkan node aslinya utuh. Jangan masukkan
+      // kembali teks yang sama sebagai node baru karena observer akan memprosesnya lagi.
+      if (!name) continue;
+      appendText(raw.slice(last, match.index));
+      frag.append(svg(name));
+      converted = true;
       last = match.index + match[0].length;
     }
-    if (last < raw.length) frag.append(document.createTextNode(raw.slice(last)));
+    if (!converted) return;
+    appendText(raw.slice(last));
     node.replaceWith(frag);
   }
   function scan(root) {
