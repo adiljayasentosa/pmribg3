@@ -219,18 +219,22 @@ const DB = {
       // Ambil identitas anggota melalui endpoint server yang memverifikasi UID.
       // Ini menghindari dashboard anggota bergantung pada query seluruh collection
       // anggota, sekaligus memulihkan binding/KTA lama yang belum lengkap.
+      console.info("[PMR][DB-INIT] 1. Mulai mengambil sesi Firebase.");
       const currentUser = firebase.auth().currentUser;
       if (!currentUser) throw new Error("Sesi Firebase anggota tidak ditemukan. Silakan login ulang.");
       const idToken = await _dbWithTimeout(currentUser.getIdToken(), 10000, "Token login anggota tidak merespons.");
+      console.info("[PMR][DB-INIT] 2. Token Firebase berhasil diperoleh.");
       const response = await _dbWithTimeout(fetch("/api/kta-member-session", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ idToken })
       }), 15000, "Server anggota tidak merespons. Periksa koneksi internet.");
+      console.info("[PMR][DB-INIT] 3. API sesi anggota merespons:", response.status);
       const memberSession = await _dbWithTimeout(response.json().catch(() => ({})), 10000, "Data sesi anggota tidak lengkap.");
       if (!response.ok || !memberSession.ok || !memberSession.member?.id) {
         throw new Error(memberSession.error || "Data anggota belum dapat dimuat. Hubungi pengurus untuk sinkronisasi akun.");
       }
+      console.info("[PMR][DB-INIT] 4. Data sesi anggota valid; menormalisasi profil.");
       const memberRecord = _normalisasiAnggota({
         id: String(memberSession.member.id),
         ...memberSession.member,
@@ -240,12 +244,16 @@ const DB = {
       AppState.anggota = [memberRecord];
       const me = memberRecord;
       AppState.memberKta = memberSession.kta || {};
+      console.info("[PMR][DB-INIT] 5. Mulai mengambil collection kegiatan.");
       AppState.kegiatan = await _fetchAman(() => fdb.collection("kegiatan").orderBy("tanggal","desc").get(), "kegiatan");
+      console.info("[PMR][DB-INIT] 6. Collection kegiatan selesai:", AppState.kegiatan.length);
       AppState.piket = []; AppState.upacara = []; AppState.presensiHistory = []; AppState.iuran = [];
       const memberStatus = String(me?.statusKeanggotaan || me?.status || 'Aktif').toLowerCase();
       const isMemberActive = memberStatus === 'aktif';
       const isMemberAlumni = memberStatus === 'alumni';
+      console.info("[PMR][DB-INIT] 7. Status anggota:", memberStatus, { isMemberActive, isMemberAlumni });
       if (me && (isMemberActive || isMemberAlumni)) {
+        console.info("[PMR][DB-INIT] 8. Mulai mengambil data operasional anggota.");
         const [piket, upacara, presensi, iuran, nominal] = isMemberActive ? await Promise.all([
           _fetchAman(() => fdb.collection("piket").orderBy("tanggal","desc").get(), "piket"),
           _fetchAman(() => fdb.collection("upacara").orderBy("tanggal","desc").get(), "upacara"),
@@ -253,12 +261,15 @@ const DB = {
           _fetchAman(() => fdb.collection("iuran").where("anggotaId","==",String(me.id)).get(), "iuran"),
           fdb.collection("iuran").doc("_pengaturan").get().then(s => s.exists ? {id:s.id,...s.data()} : null).catch(e => { console.error("[PMR] Gagal memuat iuran/_pengaturan:", e); return null; })
         ]) : [[],[],[],[],null];
+        console.info("[PMR][DB-INIT] 9. Data operasional selesai:", { piket: piket.length, upacara: upacara.length, presensi: presensi.length, iuran: iuran.length, nominalLoaded: !!nominal });
         AppState.piket = piket; AppState.upacara = upacara; AppState.presensiHistory = presensi; AppState.iuran = iuran;
         const setting = nominal; AppState.nominalIuranStandar = setting?.nominalStandar || 5000;
         // KTA sudah diverifikasi dan dimuat melalui endpoint server di atas.
         AppState.memberKta = AppState.memberKta || {};
       }
+      console.info("[PMR][DB-INIT] 10. Menghitung ringkasan anggota.");
       _hitungRingkasan();
+      console.info("[PMR][DB-INIT] 11. DB.init anggota selesai.");
       return;
     }
 
